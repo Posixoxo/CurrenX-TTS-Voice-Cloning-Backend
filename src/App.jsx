@@ -2,17 +2,27 @@ import React, { useState, useRef, useEffect } from 'react';
 import { supabase } from './supabaseClient';
 import './App.css';
 
+const FALLBACK_SPEECHIFY_VOICES = [
+  { id: 'speechify:geffen_32', name: 'Geffen (Speechify Natural)', gender: 'male' },
+  { id: 'speechify:george', name: 'George (Speechify Warm)', gender: 'male' },
+  { id: 'speechify:henry', name: 'Henry (Speechify Narrator)', gender: 'male' },
+  { id: 'speechify:carly', name: 'Carly (Speechify Clear)', gender: 'female' },
+  { id: 'speechify:kristy', name: 'Kristy (Speechify Bright)', gender: 'female' },
+  { id: 'speechify:oliver', name: 'Oliver (Speechify British)', gender: 'male' },
+];
+
 function App() {
   // TTS Control Panel State
   const [textInput, setTextInput] = useState('');
-  const [selectedVoiceUrl, setSelectedVoiceUrl] = useState('af_heart'); 
-  const [clonedVoices, setClonedVoices] = useState([]); 
-  const [isGenerating, setIsGenerating] = useState(false); 
+  const [selectedVoiceUrl, setSelectedVoiceUrl] = useState('af_heart');
+  const [clonedVoices, setClonedVoices] = useState([]);
+  const [speechifyVoices, setSpeechifyVoices] = useState(FALLBACK_SPEECHIFY_VOICES);
+  const [isGenerating, setIsGenerating] = useState(false);
   const CHARACTER_LIMIT = 3000;
 
   // Personalized Array Mixer Sliders
-  const [pitchModifier, setPitchModifier] = useState(1.0); 
-  const [speedModifier, setSpeedModifier] = useState(1.0); 
+  const [pitchModifier, setPitchModifier] = useState(1.0);
+  const [speedModifier, setSpeedModifier] = useState(1.0);
 
   // Client-Side Web Audio API Caching States
   const [audioBuffer, setAudioBuffer] = useState(null);
@@ -23,12 +33,13 @@ function App() {
 
   // Voice Cloning State
   const [isRecording, setIsRecording] = useState(false);
-  const [isUploading, setIsUploading] = useState(false); 
+  const [isUploading, setIsUploading] = useState(false);
   const [audioUrl, setAudioUrl] = useState(null);
   const [audioBlob, setAudioBlob] = useState(null);
   const [recordingDuration, setRecordingDuration] = useState(0);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [customVoiceName, setCustomVoiceName] = useState('');
+  const [cloneEngine, setCloneEngine] = useState('kokoro'); // 'kokoro' | 'speechify'
 
   // Refs for Web Audio API node routing graphs
   const audioCtxRef = useRef(null);
@@ -38,20 +49,18 @@ function App() {
   const timerRef = useRef(null);
   const fileInputRef = useRef(null);
 
-  // Derived: is the currently selected voice a cloned sample (URL) vs a preset?
-  // The backend's own resolve_voice_embedding() uses the same http/https check —
-  // kept in sync with that logic so the frontend and backend agree on what
-  // counts as a "clone request."
-  const isCloneVoiceSelected = selectedVoiceUrl.startsWith('http');
+  // Local OpenVoice URL clones require ~80+ chars; Speechify clones & presets work at any length
+  const isLocalOpenVoiceCloneSelected = selectedVoiceUrl.startsWith('http');
   const MIN_CLONE_TEXT_CHARS = 80;
   const cloneTextTooShort =
-    isCloneVoiceSelected &&
+    isLocalOpenVoiceCloneSelected &&
     textInput.trim().length > 0 &&
     textInput.trim().length < MIN_CLONE_TEXT_CHARS;
 
-  // Fetch saved voices on component initialization
+  // Fetch saved voices & Speechify catalog on component initialization
   useEffect(() => {
     fetchSavedVoices();
+    fetchSpeechifyVoices();
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
       if (audioCtxRef.current) audioCtxRef.current.close();
@@ -61,8 +70,6 @@ function App() {
   // INSTANT TUNING FX LOOP: Updates playback rate instantly if audio is currently playing
   useEffect(() => {
     if (sourceNodeRef.current && isPlaying) {
-      // Web Audio API uses continuous compound multipliers for scaling sample playback rates
-      // Multiplying Pitch scale factor by Speed scale factor shifts arrays smoothly on the fly
       const targetPlaybackRate = parseFloat(pitchModifier) * parseFloat(speedModifier);
       sourceNodeRef.current.playbackRate.setValueAtTime(targetPlaybackRate, audioCtxRef.current.currentTime);
     }
@@ -79,6 +86,19 @@ function App() {
       setClonedVoices(data || []);
     } catch (err) {
       console.error('Error loading custom voice directory:', err.message);
+    }
+  };
+
+  const fetchSpeechifyVoices = async () => {
+    try {
+      const response = await fetch('http://localhost:8000/api/speechify/voices');
+      if (!response.ok) return;
+      const data = await response.json();
+      if (Array.isArray(data.voices) && data.voices.length > 0) {
+        setSpeechifyVoices(data.voices);
+      }
+    } catch (err) {
+      console.warn('Using fallback Speechify preset list:', err.message);
     }
   };
 
@@ -99,7 +119,7 @@ function App() {
 
     try {
       console.log('Fetching raw baseline wave parameters from FastAPI engine...');
-      
+
       const response = await fetch('http://localhost:8000/api/tts/download', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -118,25 +138,21 @@ function App() {
           const parsed = JSON.parse(errorText);
           if (parsed.detail) message = parsed.detail;
         } catch {
-          // errorText wasn't JSON (e.g. a plain-text 500 page) — use as-is
+          // errorText wasn't JSON — use as-is
         }
         throw new Error(message);
       }
 
       const arrayBuffer = await response.arrayBuffer();
-      
-      // Initialize Web Audio context environment map if uninitialized
+
       if (!audioCtxRef.current) {
         audioCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
       }
 
-      // Decode the raw WAV stream binary directly into an immutable local client cache buffer
       const decodedBuffer = await audioCtxRef.current.decodeAudioData(arrayBuffer);
       setAudioBuffer(decodedBuffer);
-      
+
       console.log('Success: Core audio array matrices successfully cached inside client memory.');
-      
-      // Instantly start playing the newly cached audio
       playCachedAudio(decodedBuffer);
 
     } catch (err) {
@@ -153,16 +169,13 @@ function App() {
 
     stopClientAudio();
 
-    // Re-verify that the pipeline runtime hasn't suspended to save system power boundaries
     if (audioCtxRef.current.state === 'suspended') {
       audioCtxRef.current.resume();
     }
 
-    // Build standard Web Audio node path tree
     const source = audioCtxRef.current.createBufferSource();
     source.buffer = bufferToPlay;
 
-    // Apply baseline slider modifiers explicitly to the execution thread node context
     const currentRate = parseFloat(pitchModifier) * parseFloat(speedModifier);
     source.playbackRate.setValueAtTime(currentRate, audioCtxRef.current.currentTime);
 
@@ -177,15 +190,15 @@ function App() {
     source.start(0);
   };
 
-const stopClientAudio = () => {
+  const stopClientAudio = () => {
     if (sourceNodeRef.current) {
       try {
         sourceNodeRef.current.stop();
       } catch (e) {
-        // Safe tracking cleanup if audio already ended naturally
+        // Safe cleanup if audio already ended naturally
       }
       sourceNodeRef.current.disconnect();
-      sourceNodeRef.current = null; // <-- Change 'None' to 'null' here!
+      sourceNodeRef.current = null;
     }
     setIsPlaying(false);
   };
@@ -272,15 +285,15 @@ const stopClientAudio = () => {
     setAudioUrl(url);
   };
 
-  // --- Voice Sync Logic ---
+  // --- Voice Sync Logic (Supports both Kokoro/OpenVoice & Speechify Cloud Cloning) ---
   const handleCreateClone = async () => {
     if (!audioBlob) return alert('Please record or upload a sample first!');
     if (!customVoiceName.trim()) return alert('Please provide a name/label for your custom voice clone!');
-    
+
     setIsUploading(true);
 
     try {
-      const userId = "00000000-0000-0000-0000-000000000000"; 
+      const userId = "00000000-0000-0000-0000-000000000000";
       const fileExtension = activeTab === 'upload' ? audioBlob.name.split('.').pop() : 'webm';
       const fileName = `voice_${Date.now()}.${fileExtension}`;
       const filePath = `samples/${fileName}`;
@@ -297,6 +310,30 @@ const stopClientAudio = () => {
         .getPublicUrl(filePath);
 
       console.log('Step B: Storage upload verified. Synced URL:', publicUrl);
+
+      let providerVoiceId = 'local_kokoro_preset';
+
+      // If Speechify Cloud Clone is selected, register the sample with Speechify /v1/voices
+      if (cloneEngine === 'speechify') {
+        console.log('Step B2: Cloning voice on Speechify Cloud API...');
+        const cloneRes = await fetch('http://localhost:8000/api/speechify/clone', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: customVoiceName.trim(),
+            sample_url: publicUrl
+          })
+        });
+
+        if (!cloneRes.ok) {
+          const errBody = await cloneRes.text();
+          throw new Error(`Speechify clone failed: ${errBody}`);
+        }
+
+        const cloneData = await cloneRes.json();
+        providerVoiceId = cloneData.voice_id; // e.g. "speechify:<id>"
+      }
+
       const { error: dbError } = await supabase
         .from('cloned_voices')
         .insert([
@@ -304,19 +341,19 @@ const stopClientAudio = () => {
             user_id: userId,
             voice_name: customVoiceName.trim(),
             sample_file_url: publicUrl,
-            provider_voice_id: 'local_kokoro_preset' 
+            provider_voice_id: providerVoiceId
           }
         ]);
 
       if (dbError) throw dbError;
 
       alert(`"${customVoiceName}" added successfully to your custom voice profile registry!`);
-      
+
       setAudioUrl(null);
       setAudioBlob(null);
       setUploadedFileName('');
       setCustomVoiceName('');
-      fetchSavedVoices(); 
+      fetchSavedVoices();
 
     } catch (err) {
       console.error('Critical Architecture Operation Aborted:', err);
@@ -337,15 +374,15 @@ const stopClientAudio = () => {
         {/* Left Panel: Text Input & Generation */}
         <section className="card text-section">
           <h2>1. Text to Speech</h2>
-          
+
           <div className="voice-selector">
             <label htmlFor="voice-select">Choose Voice Profiles:</label>
-            <select 
-              id="voice-select" 
-              value={selectedVoiceUrl} 
+            <select
+              id="voice-select"
+              value={selectedVoiceUrl}
               onChange={(e) => setSelectedVoiceUrl(e.target.value)}
             >
-              <optgroup label="Premium Native Profiles (High Inflection)">
+              <optgroup label="Premium Native Profiles (Kokoro Local)">
                 <option value="af_heart">Kokoro Engine (af_heart - Neutral Female)</option>
                 <option value="af_bella">Bella (American Female - Nostalgic/Clear)</option>
                 <option value="af_nicole">Nicole (American Female - Crisp/Dynamic)</option>
@@ -353,6 +390,14 @@ const stopClientAudio = () => {
                 <option value="am_adam">Adam (American Male - Deep Voice/Narrator)</option>
                 <option value="bf_emma">Emma (British Female - Crisp Accent)</option>
                 <option value="bm_george">George (British Male - Smooth Accent)</option>
+              </optgroup>
+
+              <optgroup label="Speechify Cloud Voices (Simba API)">
+                {speechifyVoices.map((sv) => (
+                  <option key={sv.id} value={sv.id}>
+                    {sv.name} ({sv.gender})
+                  </option>
+                ))}
               </optgroup>
 
               <optgroup label="Custom Blended Models (Multi-Vector Mixes)">
@@ -370,11 +415,20 @@ const stopClientAudio = () => {
                 {clonedVoices.length === 0 ? (
                   <option value="none" disabled>No cloned voices saved yet...</option>
                 ) : (
-                  clonedVoices.map((voice) => (
-                    <option key={voice.id} value={voice.sample_file_url}>
-                      {voice.voice_name} (Recorded Sample)
-                    </option>
-                  ))
+                  clonedVoices.map((voice) => {
+                    const isSpeechifyClone =
+                      voice.provider_voice_id && voice.provider_voice_id.startsWith('speechify:');
+                    const optionValue = isSpeechifyClone
+                      ? voice.provider_voice_id
+                      : voice.sample_file_url;
+                    const badge = isSpeechifyClone ? 'Speechify Clone' : 'OpenVoice Sample';
+
+                    return (
+                      <option key={voice.id} value={optionValue}>
+                        {voice.voice_name} ({badge})
+                      </option>
+                    );
+                  })
                 )}
               </optgroup>
             </select>
@@ -394,7 +448,7 @@ const stopClientAudio = () => {
             </div>
             {cloneTextTooShort && (
               <p style={{ color: '#fbbf24', fontSize: '0.8rem', margin: '6px 0 0 0' }}>
-                ⚠️ Cloned voices need at least {MIN_CLONE_TEXT_CHARS} characters of text to work reliably — you have {textInput.trim().length}.
+                ⚠️ Local OpenVoice clones need at least {MIN_CLONE_TEXT_CHARS} characters of text to work reliably — you have {textInput.trim().length}.
               </p>
             )}
           </div>
@@ -404,17 +458,17 @@ const stopClientAudio = () => {
             <h3 style={{ fontSize: '0.95rem', margin: '0 0 12px 0', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
               🎛️ Live Real-Time Fine-Tuning Console
             </h3>
-            
+
             <div className="slider-group" style={{ marginBottom: '12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1', fontSize: '0.9rem', marginBottom: '4px' }}>
                 <label>Vocal Pitch Frequency Shift</label>
                 <span style={{ fontWeight: 'bold', color: '#38bdf8' }}>{pitchModifier}x</span>
               </div>
-              <input 
-                type="range" 
-                min="0.50" 
-                max="1.50" 
-                step="0.02" 
+              <input
+                type="range"
+                min="0.50"
+                max="1.50"
+                step="0.02"
                 value={pitchModifier}
                 onChange={(e) => setPitchModifier(e.target.value)}
                 style={{ width: '100%', accentColor: '#38bdf8' }}
@@ -431,11 +485,11 @@ const stopClientAudio = () => {
                 <label>Vocal Speed Multiplier</label>
                 <span style={{ fontWeight: 'bold', color: '#a78bfa' }}>{speedModifier}x</span>
               </div>
-              <input 
-                type="range" 
-                min="0.50" 
-                max="2.00" 
-                step="0.05" 
+              <input
+                type="range"
+                min="0.50"
+                max="2.00"
+                step="0.05"
                 value={speedModifier}
                 onChange={(e) => setSpeedModifier(e.target.value)}
                 style={{ width: '100%', accentColor: '#a78bfa' }}
@@ -444,9 +498,9 @@ const stopClientAudio = () => {
           </div>
 
           <div style={{ display: 'flex', gap: '10px' }}>
-            <button 
-              className="btn btn-primary" 
-              onClick={handleGenerateSpeech} 
+            <button
+              className="btn btn-primary"
+              onClick={handleGenerateSpeech}
               disabled={!textInput.trim() || isGenerating || cloneTextTooShort}
               style={{ flex: 1 }}
             >
@@ -454,7 +508,7 @@ const stopClientAudio = () => {
             </button>
 
             {audioBuffer && (
-              <button 
+              <button
                 className="btn"
                 onClick={isPlaying ? stopClientAudio : () => playCachedAudio()}
                 style={{ background: isPlaying ? '#ef4444' : '#10b981', color: 'white', padding: '0 20px' }}
@@ -479,12 +533,12 @@ const stopClientAudio = () => {
         {/* Right Panel: Custom Voice Cloning Engine */}
         <section className="card cloning-section">
           <h2>2. Custom Voice Cloning Engine</h2>
-          
+
           <div className="voice-selector" style={{ marginBottom: '10px' }}>
             <label>Name Your Custom Voice Profile:</label>
-            <input 
-              type="text" 
-              placeholder="e.g., My Cloned Voice V1" 
+            <input
+              type="text"
+              placeholder="e.g., My Cloned Voice V1"
               value={customVoiceName}
               onChange={(e) => setCustomVoiceName(e.target.value)}
               className="voice-name-input"
@@ -492,15 +546,28 @@ const stopClientAudio = () => {
             />
           </div>
 
+          <div className="voice-selector" style={{ marginBottom: '12px' }}>
+            <label htmlFor="clone-engine-select">Cloning Engine Backend:</label>
+            <select
+              id="clone-engine-select"
+              value={cloneEngine}
+              onChange={(e) => setCloneEngine(e.target.value)}
+              disabled={isUploading}
+            >
+              <option value="kokoro">Kokoro + OpenVoice V2 (Local Zero-Shot)</option>
+              <option value="speechify">Speechify Cloud Clone (Simba Instant Clone)</option>
+            </select>
+          </div>
+
           <div className="tab-navigation">
-            <button 
+            <button
               className={`tab-btn ${activeTab === 'record' ? 'tab-active' : ''}`}
               onClick={() => switchTab('record')}
               disabled={isUploading}
             >
               🎤 Live Record
             </button>
-            <button 
+            <button
               className={`tab-btn ${activeTab === 'upload' ? 'tab-active' : ''}`}
               onClick={() => switchTab('upload')}
               disabled={isUploading}
@@ -508,9 +575,9 @@ const stopClientAudio = () => {
               📁 Upload File
             </button>
           </div>
-          
+
           {activeTab === 'record' && (
-            <div 
+            <div
               className={`placeholder-zone ${isRecording ? 'recording-active' : ''}`}
               onClick={isRecording ? stopRecording : startRecording}
               style={{ pointerEvents: isUploading ? 'none' : 'auto' }}
@@ -522,13 +589,13 @@ const stopClientAudio = () => {
           )}
 
           {activeTab === 'upload' && (
-            <div 
-              className="placeholder-zone upload-zone" 
+            <div
+              className="placeholder-zone upload-zone"
               onClick={isUploading ? null : () => fileInputRef.current.click()}
               style={{ pointerEvents: isUploading ? 'none' : 'auto' }}
             >
-              <input 
-                type="file" 
+              <input
+                type="file"
                 ref={fileInputRef}
                 onChange={handleFileUpload}
                 accept="audio/*"
@@ -547,8 +614,8 @@ const stopClientAudio = () => {
             </div>
           )}
 
-          <button 
-            className="btn btn-accent" 
+          <button
+            className="btn btn-accent"
             onClick={handleCreateClone}
             disabled={!audioBlob || isRecording || isUploading}
           >
